@@ -1,4 +1,17 @@
-# Recursive Bayesian Lane-Change Intention Prediction
+```
+# This file is part of the paper:
+#
+#    "Robust lane-change intention anticipation under uncertainty
+#          based on a recursive Bayesian filtering approach"
+#
+#    https://github.com/HenKlei/LANE-CHANGE-INTENTIONS.git
+#
+# Copyright 2026 all developers. All rights reserved.
+# License: BSD-3-Clause (http://opensource.org/licenses/BSD-3-Clause)
+# Authors: Dilara Kılınç, Hendrik Kleikamp, Bruno Viti
+```
+
+# Robust lane-change intention anticipation under uncertainty based on a recursive Bayesian filtering approach
 
 Code accompanying the paper on lane-change intention prediction with a **recursive
 Bayesian intention filter**. A per-frame classifier (a generative per-class **GMM**
