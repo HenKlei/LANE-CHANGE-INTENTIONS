@@ -1,0 +1,7 @@
+*.ipynb_checkpoints*
+*__pycache__*
+models
+venv
+figures
+data
+.virtual_documents
