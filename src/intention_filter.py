@@ -147,6 +147,32 @@ def filter_track(ll_track, A, w, b0=None):
     return np.stack([belief_at(ll_track, t, A, w, b0) for t in range(len(ll_track))])
 
 
+def windowed_beliefs(ll, rows, pos, w, A):
+    """Vectorised ``belief_at`` for many frames at once (uniform b0).
+
+    ll: (n,K) per-frame scaled likelihoods over the whole (track-contiguous) table;
+    rows: global row indices of the query frames; pos: their position within their
+    track (``ctx.pos_in_track[rows]``); w: window length in frames. Tracks must be
+    stored contiguously in frame order (as in ``build_context``), so the window of
+    row g is rows g-L..g with L = min(pos, w-1). Advances all query frames one
+    window step at a time -- O(w) numpy passes instead of a Python loop per frame,
+    and numerically identical to ``belief_at`` (verified in the revision scripts).
+    """
+    rows = np.asarray(rows); pos = np.asarray(pos)
+    K = ll.shape[1]
+    L = np.minimum(pos, max(w, 1) - 1)
+    start = rows - L
+    b = ll[start] / K
+    s = b.sum(1, keepdims=True)
+    b = np.where(s > 0, b / np.where(s > 0, s, 1), 1.0 / K)
+    for i in range(1, int(L.max(initial=0)) + 1):
+        act = L >= i
+        nb = ll[start[act] + i] * (b[act] @ A)
+        s = nb.sum(1, keepdims=True)
+        b[act] = np.where(s > 0, nb / np.where(s > 0, s, 1), 1.0 / K)
+    return b
+
+
 def forward_filter(ll_track, A, b0=None):
     """Unbounded (full-history) recursive Bayes filter over a whole track, O(n).
     Belief is carried from the track start with no window reset -- so it bridges

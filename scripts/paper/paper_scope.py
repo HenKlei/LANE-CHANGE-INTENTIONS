@@ -11,7 +11,9 @@ carefully-developed scopes and ask three things directly:
      surrounding features grow more important as the horizon lengthens.
 
 Clean data only (no dropout); per-frame prediction at balanced protocol-A instants
-(the filter is an orthogonal axis studied elsewhere).  Both the generative GMM and
+(the filter is an orthogonal axis studied elsewhere). For Table 1 (comparison with
+TN2) the same instants are additionally scored by the recursive Bayesian filter with
+window W_S (columns *_filt_acc, plain accuracy); the per-frame columns are unchanged.  Both the generative GMM and
 the discriminative GBM are reported so the GMM's dimensionality limit is visible
 against a model that is indifferent to it.
 """
@@ -26,9 +28,11 @@ from sklearn.metrics import accuracy_score, balanced_accuracy_score
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from src.experiment import FPS, GBM_PARAMS, load_context, calib_eval_split, occlusion_setup, train_gbm
+from src.experiment import (FPS, GBM_PARAMS, load_context, calib_eval_split, occlusion_setup,
+                            train_gbm, transition_matrix)
 from src.preprocessing import NEIGHBOR_SLOTS
-from src.intention_filter import (KIN, scope_features, predict_proba_3class)
+from src.intention_filter import (KIN, scope_features, predict_proba_3class, scaled_likelihood,
+                                  windowed_beliefs)
 from src.intention_eval import label_band, sample_instants
 from src.feature_reduction import GenerativeGMM, class_conditioning
 
@@ -36,6 +40,7 @@ from src.feature_reduction import GenerativeGMM, class_conditioning
 HORIZONS = [1, 2, 3, 4, 5, 6]
 REF_H = 4                           # horizon for the size / conditioning figure
 N_SEEDS = 3
+W_S = 0.4                           # recursive-filter window for the filtered columns (Table 1)
 GMM_COMPONENTS = 3
 GMM_REG_COVAR = 1e-2
 FIG = ROOT / "figures"; FIG.mkdir(parents=True, exist_ok=True)
@@ -53,6 +58,8 @@ SCOPES = {
     "full_cont": KIN + sur(NEIGHBOR_SLOTS),                     # 20 (all slots, no flags)
     "full(+present)": scope_features("full"),                   # 28 (+present flags)
 }
+
+w = int(round(W_S * FPS))
 
 print("building context ...")
 ctx = load_context(fps=FPS)
@@ -75,7 +82,10 @@ def eval_scope(H, feats):
         _OCC[key] = occlusion_setup(ctx, feats, eval_keys)   # per-scope slot maps (cached)
     occ = _OCC[key]
     gbm = train_gbm(ctx, feats, tr_rows, tr_lab, augment=True, fill=occ.feat_mean, occ=occ)
-    accg, accb, pag, pab = [], [], [], []   # balanced (g,b) + plain accuracy (g,b)
+    prior = np.array([(tr_lab == c).mean() for c in (0, 1, 2)])
+    A = transition_matrix(ctx, y)
+    accg, accb, pag, pab = [], [], [], []   # balanced (g,b) + plain accuracy (g,b), per-frame
+    fpg, fpb = [], []                       # plain accuracy of the recursive filter (Table 1)
     for sd in range(N_SEEDS):
         te, tl = sample_instants(ctx, eval_keys, y, 400 + sd)
         Xte = ctx.df.loc[te, feats].values
@@ -83,8 +93,18 @@ def eval_scope(H, feats):
         pb = predict_proba_3class(gbm, Xte).argmax(1)
         accg.append(balanced_accuracy_score(tl, pg)); accb.append(balanced_accuracy_score(tl, pb))
         pag.append(accuracy_score(tl, pg)); pab.append(accuracy_score(tl, pb))
-    return (100 * np.mean(accg), 100 * np.mean(accb), max(class_conditioning(gmm).values()),
-            100 * np.mean(pag), 100 * np.mean(pab))
+        # recursive filter: emissions on the window frames of each instant only
+        pos = ctx.pos_in_track[te]
+        win = np.unique(np.concatenate([np.arange(g - min(p, w - 1), g + 1) for g, p in zip(te, pos)]))
+        Xw = ctx.df.loc[win, feats].values
+        llg = np.zeros((len(ctx.df), 3)); llg[win] = gmm.likelihood(Xw)
+        llb = np.zeros((len(ctx.df), 3)); llb[win] = scaled_likelihood(predict_proba_3class(gbm, Xw), prior)
+        qg = windowed_beliefs(llg, te, pos, w, A).argmax(1)
+        qb = windowed_beliefs(llb, te, pos, w, A).argmax(1)
+        fpg.append(accuracy_score(tl, qg)); fpb.append(accuracy_score(tl, qb))
+    m = lambda v: 100 * np.mean(v)
+    return (m(accg), m(accb), max(class_conditioning(gmm).values()), m(pag), m(pab),
+            m(fpg), m(fpb))
 
 
 # ---- run the scope x horizon grid ----
@@ -93,10 +113,12 @@ for H in HORIZONS:
     print(f"\n--- horizon h={H}s ---")
     print(f"  {'scope':<16} {'dim':>3} | {'GMM acc':>7} {'GBM acc':>7} | {'GMM maxcond':>11}")
     for name, feats in SCOPES.items():
-        ag, ab, cond, ag_acc, ab_acc = eval_scope(H, feats)
+        ag, ab, cond, ag_acc, ab_acc, fg_acc, fb_acc = eval_scope(H, feats)
         rows.append(dict(H=H, scope=name, dim=len(feats), gmm=ag, gbm=ab, cond=cond,
-                         gmm_acc=ag_acc, gbm_acc=ab_acc))
-        print(f"  {name:<16} {len(feats):>3} | {ag:>7.1f} {ab:>7.1f} | {cond:>11.0f}")
+                         gmm_acc=ag_acc, gbm_acc=ab_acc,
+                         gmm_filt_acc=fg_acc, gbm_filt_acc=fb_acc))
+        print(f"  {name:<16} {len(feats):>3} | {ag:>7.1f} {ab:>7.1f} | {cond:>11.0f}"
+              f"   (filter w={W_S}s, plain acc: {fg_acc:.1f} {fb_acc:.1f})")
 
 res = pd.DataFrame(rows)
 res.to_csv(FIG / "scope_horizon.csv", index=False)

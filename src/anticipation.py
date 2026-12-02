@@ -61,6 +61,48 @@ def add_anticipation_labels(df, horizon_s=3.0, min_lead_s=0.0, fps=25):
     return df
 
 
+def lateral_onset(df, fps=25, thr_mps=0.2):
+    """Onset of the lateral motion of each lane change (reviewer request: the lane
+    crossing is not the start of the manoeuvre).
+
+    For a lane-change track let u_t = vy_t * sign(laneId_last - laneId_first) be the
+    lateral velocity TOWARDS the target lane (highD: y and laneId both grow
+    downward, so moving to a larger laneId means vy > 0). The onset is the first
+    frame of the final contiguous run, ending at the last pre-crossing frame, in
+    which u_t >= thr_mps. If the last pre-crossing frame is already below the
+    threshold, the onset is placed at the crossing (lead 0).
+
+    ``df`` must be sorted by (recordingId, trackId, frame) and carry laneId, vy,
+    side, ttlc_s. Returns ``(tto_s, onset_lead_s)``: per-row time to onset in
+    seconds (positive = before onset, NaN for lane-keep tracks) and a per-row copy
+    of the track's onset lead (time from onset to crossing, NaN for lane-keep).
+    """
+    key = [df["recordingId"], df["trackId"]]
+    g = df.groupby(key, sort=False)
+    dlane = np.sign(g["laneId"].transform("last") - g["laneId"].transform("first")).values
+    u = df["vy"].values * dlane
+    ttlc_f = np.rint(df["ttlc_s"].values * fps)
+    tto = np.full(len(df), np.nan); lead = np.full(len(df), np.nan)
+    lc = df["side"].values != LK
+    starts = np.flatnonzero(np.r_[True, (df["recordingId"].values[1:] != df["recordingId"].values[:-1])
+                                  | (df["trackId"].values[1:] != df["trackId"].values[:-1])])
+    ends = np.r_[starts[1:], len(df)]
+    for a, b in zip(starts, ends):
+        if not lc[a]:
+            continue
+        tf = ttlc_f[a:b]; pre = np.flatnonzero(tf > 0)
+        if len(pre) == 0:
+            continue
+        on = pre[-1] + 1                                   # crossing frame (ttlc = 0)
+        r = pre[-1]
+        while r >= pre[0] and u[a + r] >= thr_mps:
+            on = r; r -= 1
+        on_ttlc = tf[on] if on < len(tf) else 0.0
+        lead[a:b] = on_ttlc / fps
+        tto[a:b] = (tf - on_ttlc) / fps
+    return tto, lead
+
+
 def estimate_transition_matrix(df, state_col="y_intent", alpha=0.0, states=(LK, LEFT, RIGHT)):
     """Maximum-likelihood (optionally Laplace-smoothed) transition matrix from
     per-frame state sequences. Transitions are counted WITHIN tracks only.

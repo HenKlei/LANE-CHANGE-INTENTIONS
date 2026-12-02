@@ -33,9 +33,25 @@ place the raw recordings locally:
 ```
 data/raw_data/<rec>/<rec>_tracks.csv
 data/raw_data/<rec>/<rec>_tracksMeta.csv     # rec = 01, 02, ...
+data/raw_data/<rec>/<rec>_recordingMeta.csv  # only needed by paper_dataset.py
 ```
 
 `data/` is git-ignored, so nothing from the dataset ever enters version control.
+
+The official highD release ships all files flat in one folder
+(`highD-dataset-v1.0/data/<rec>_tracks.csv`, ...). Instead of copying, the expected
+layout can be created with symbolic links:
+
+```
+SRC=/path/to/highD-dataset-v1.0/data
+for i in $(seq -w 1 60); do
+    mkdir -p data/raw_data/$i
+    for f in tracks tracksMeta recordingMeta; do ln -sf $SRC/${i}_$f.csv data/raw_data/$i/${i}_$f.csv; done
+done
+```
+
+`paper_dataset.py` (see §4) reads all recordings found under `data/raw_data/` to report
+the composition of the full dataset; all other scripts only need the selected ones.
 
 ## 2. Environment
 
@@ -71,8 +87,9 @@ quick-look PNG) into `figures/`. Then a consistency check and the LaTeX builder 
 those CSVs into the paper's tables/figures:
 
 ```
-for s in scope robustness runtime calibration consistency anticipation \
-         window window_dropout train_dropout baselines; do
+for s in dataset scope robustness runtime calibration consistency anticipation \
+         window window_dropout train_dropout baselines \
+         ttm window_horizon neighbour_info failures; do
     ./venv/bin/python scripts/paper/paper_$s.py
 done
 ./venv/bin/python scripts/paper/check_consistency.py   # asserts shared anchor numbers agree
@@ -86,21 +103,42 @@ number.
 
 ### Script → figure/table map
 
+Table files are written to `figures/tex/tables/`; the paper element is given by its
+LaTeX label, since table numbers depend on the manuscript version.
+
 | script | produces | paper element |
 |---|---|---|
-| `paper_scope.py`         | `scope_horizon.csv`                                   | **Table 1** (benchmark vs. horizon), Fig. `scope` |
-| `paper_robustness.py`    | `paper_robustness_{dropout,horizon,tables}.csv`       | **Table 2** (robustness), Fig. `robustness`, Fig. `robhorizon` |
-| `paper_runtime.py`       | `paper_runtime.csv`                                   | **Table 3** (runtime) |
-| `paper_calibration.py`   | `paper_calibration.csv`, `..._reliability.csv`        | **Table 4** (calibration), Fig. `calibration`, Fig. `reliability` |
+| `paper_dataset.py`       | `paper_dataset.csv`, `paper_dataset_onset.csv`        | `tab:dataset` (`t8_dataset.tex`) and the numbers in the text on the data composition and on the onset of the lateral motion |
+| `paper_scope.py`         | `scope_horizon.csv`                                   | `tab:benchmark` (`t1_benchmark.tex`, comparison with TN2, per-frame and filter), Fig. `scope` |
+| `paper_robustness.py`    | `paper_robustness_{dropout,horizon,tables}.csv`       | `tab:robustness` (`t2_robustness.tex`), Fig. `robustness`, Fig. `robhorizon` |
+| `paper_runtime.py`       | `paper_runtime.csv`                                   | `tab:runtime` (`t3_runtime.tex`) |
+| `paper_calibration.py`   | `paper_calibration.csv`, `..._reliability.csv`        | `tab:calibration` (`t4_calibration.tex`), Fig. `calibration`, Fig. `reliability` |
 | `paper_consistency.py`   | `paper_consistency.csv`                                | Fig. `consistency` (flip-rate vs. accuracy) |
 | `paper_anticipation.py`  | `lead_sweep.csv`                                       | Fig. `anticipation` (recall vs. required lead) |
 | `paper_window.py`        | `paper_window.csv`                                     | Fig. `window` (filter window, clean) |
 | `paper_window_dropout.py`| `paper_window_dropout.csv`                            | Fig. `windowdropout` (window under occlusion) |
 | `paper_train_dropout.py` | `paper_train_dropout.csv`                             | Fig. `traindropout` (train-time dropout augmentation) |
 | `paper_baselines.py`     | `paper_baselines_{clean,dropout}.csv`                 | Fig. `baselines` (external baselines vs. filter) |
+| `paper_ttm.py`           | `paper_ttm_{crossing,onset,commit}.csv`               | `tab:ttm-crossing` (`t5_ttm_crossing.tex`), `tab:ttm-onset` (`t6_ttm_onset.tex`): recall vs. time to the lane change and vs. onset of the lateral motion |
+| `paper_window_horizon.py`| `paper_window_horizon.csv`                             | Fig. `window-horizon` (`fig_window_horizon.tex`, data `window_horizon_{gbm,gmm}.dat`): heat maps of the joint influence of filter window *w* and horizon *h* |
+| `paper_neighbour_info.py`| `paper_neighbour_info.csv`                             | `tab:neighbour-info` (`t7_neighbour_info.tex`): kinematics only / full / partial / all neighbours dropped |
+| `paper_failures.py`      | `paper_failures_instants.csv`                          | `tab:failures` (`t9_failures.tex`): analysis of prediction errors |
+
+The last four scripts and `paper_dataset.py` were added during the first review round.
+The onset of the lateral motion is computed by `src.anticipation.lateral_onset`; the
+revision scripts use the vectorised filter `src.intention_filter.windowed_beliefs`,
+which is numerically identical to the per-frame loop (`belief_at`) of the original
+scripts. The `h = 4 s` row of `paper_window_horizon.csv` reproduces `paper_window.csv`.
 
 Support: `series.py` writes the shared pgfplots styles; `build_latex.py` assembles
-everything under `figures/tex/`.
+everything under `figures/tex/`. It requires the CSVs of all original experiment
+scripts; the tables of the revision scripts are only built if their CSVs exist. A single
+table can also be regenerated directly, e.g.
+
+```
+./venv/bin/python -c "import sys; sys.path.insert(0, 'scripts/paper'); \
+import build_latex as b; b.table_failures()"
+```
 
 ### Runtime
 
@@ -116,12 +154,21 @@ any order; `check_consistency.py` and `build_latex.py` run last.
 | `calibration` | ~1 min | | `train_dropout` | ~35 min |
 | `anticipation` | ~1.5 min | | `robustness` | ~74 min |
 | `runtime` | ~1.5 min | | `check_consistency` + `build_latex` | <1 min |
-| `scope` | ~1.5 min | | | |
+| `scope` | ~1.7 min | | | |
 
-A full experiment rebuild is **about 2.3 hours**, dominated by the two dropout sweeps
-(`robustness`, `train_dropout`); data preparation (§3) adds roughly 15–20 min. Times
-scale with the horizons, dropout rates, and seeds in each script's `CONFIG` block and
-with the available CPU cores.
+Scripts added during the first review round (measured on a 16-thread AMD Ryzen 7 PRO
+8840HS laptop):
+
+| script | time | | script | time |
+|---|--:|---|---|--:|
+| `dataset` | ~45 s | | `window_horizon` | ~6 min |
+| `failures` | ~30 s | | `neighbour_info` | ~31 min |
+| `ttm` | ~1 min | | | |
+
+A full experiment rebuild takes **about 3 hours**, dominated by the dropout sweeps
+(`robustness`, `train_dropout`, `neighbour_info`); data preparation (§3) adds a few
+minutes (about 4 min on the machine above). Times scale with the horizons, dropout
+rates, and seeds in each script's `CONFIG` block and with the available CPU cores.
 
 ## 5. Repository layout
 
@@ -130,9 +177,10 @@ src/                 core library
   data_loader.py       read raw highD tracks/meta
   labeling.py          per-track manoeuvre labels
   features.py          raw → labelled ego-feature table (stage 1)
-  anticipation.py      horizon-band labels + transition-matrix estimation
+  anticipation.py      horizon-band labels, transition-matrix estimation, onset of lateral motion
   preprocessing.py     neighbour-slot definitions, imputation helpers
   intention_filter.py  feature scopes, GBM/GMM emission, scaled-likelihood, Bayes filter
+                       (per-frame and vectorised windowed version)
   feature_reduction.py generative per-class GMM (+ analytic marginalisation)
   calibration.py       Venn-ABERS / isotonic / beta (shared one-vs-rest wrapper)
   intention_eval.py    metrics + evaluation-instant sampling

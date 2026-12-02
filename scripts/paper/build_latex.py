@@ -95,29 +95,215 @@ def _booktabs(header, rows, colspec, caption, label):
     L = [r"\begin{table}[htbp]", r"  \centering",
          f"  \\begin{{tabular}}{{{colspec}}}", r"    \toprule",
          "    " + " & ".join(header) + r" \\", r"    \midrule"]
-    L += ["    " + " & ".join(r) + r" \\" for r in rows]
+    # a row is a list of cells, None (-> \midrule) or a raw LaTeX line (str, e.g. \cmidrule)
+    L += [r"    \midrule" if r is None else "    " + r if isinstance(r, str)
+          else "    " + " & ".join(r) + r" \\" for r in rows]
     L += [r"    \bottomrule", r"  \end{tabular}",
           f"  \\caption{{{caption}}}", f"  \\label{{{label}}}", r"\end{table}"]
     return "\n".join(L) + "\n"
 
 
+def _fmt(v, nd=1):
+    return "--" if v is None or (isinstance(v, float) and np.isnan(v)) else f"{v:.{nd}f}"
+
+
+TTM_MODELS = [("filter-GBM", "filter-GBM"), ("filter-GMM", "filter-GMM"),
+              ("filter-GBM-kin", "filter-GBM (kin.)"), ("filter-GMM-kin", "filter-GMM (kin.)")]
+
+
+def table_ttm_crossing():
+    """Revision (R2 #5): lane-change recall per 1 s interval of time to the lane change,
+    for training horizons 4 s and 6 s, plus the keep-lane specificity."""
+    df = pd.read_csv(FIG / "paper_ttm_crossing.csv")
+    edges = sorted(df.lo.unique())
+    header = [r"$h$", "Model"] + [f"${lo:g}$--${lo + 1:g}$\\,s" for lo in edges] + ["Keep"]
+    rows = []
+    for H in sorted(df.H.unique()):
+        for i, (key, name) in enumerate(TTM_MODELS):
+            d = df[(df.H == H) & (df.model == key)].set_index("lo")
+            rows.append([f"{H:g}\\,s" if i == 0 else "", name]
+                        + [_fmt(d.recall.get(lo, np.nan)) for lo in edges]
+                        + [_fmt(d.keep_spec.iloc[0])])
+    rows = _midrule_between(rows, every=len(TTM_MODELS))
+    txt = _booktabs(header, rows, "ll" + "r" * (len(edges) + 1),
+                    "Lane-change recall in percent for different intervals of the time to the "
+                    "lane change, for the prediction horizons~$h=4$\\,s and~$h=6$\\,s "
+                    "($w=0.4$\\,s, clean data). The recall is computed over all frames of the "
+                    "evaluation lane-change tracks within the respective interval (averaged per "
+                    "track first). The last column reports the fraction of frames of the "
+                    "evaluation lane-keeping tracks that are classified as lane keeping. "
+                    "``kin.'' denotes models using only the kinematic features of the target "
+                    "vehicle.", "tab:ttm-crossing")
+    (TAB / "t5_ttm_crossing.tex").write_text(txt)
+
+
+def table_ttm_onset():
+    """Revision (R1 / R2 #3): recall relative to the onset of the lateral motion and the
+    fraction of lane changes with a sustained commitment before the onset."""
+    on = pd.read_csv(FIG / "paper_ttm_onset.csv")
+    cm = pd.read_csv(FIG / "paper_ttm_commit.csv")
+    bins = list(dict.fromkeys(zip(on.lo, on.hi)))
+    lab = {(-np.inf, 0.0): "after"}
+    header = [r"$h$", "Model"] + [lab.get(b, f"${b[0]:g}$--${b[1]:g}$\\,s" if np.isfinite(b[1])
+                                   else f"$>{b[0]:g}$\\,s") for b in bins] + ["Commit."]
+    rows = []
+    for H in sorted(on.H.unique()):
+        n = on[(on.H == H) & (on.model == TTM_MODELS[0][0])].n_tracks.values
+        rows.append([f"{H:g}\\,s", r"\emph{lane changes}"] + [f"\\emph{{{int(v)}}}" for v in n] + [""])
+        for key, name in TTM_MODELS:
+            d = on[(on.H == H) & (on.model == key)]
+            c = cm[(cm.H == H) & (cm.model == key)].committed_before_onset.values[0]
+            rows.append(["", name] + [_fmt(v) for v in d.recall.values] + [_fmt(c)])
+    rows = _midrule_between(rows, every=len(TTM_MODELS) + 1)
+    txt = _booktabs(header, rows, "ll" + "r" * (len(bins) + 1),
+                    "Lane-change recall in percent relative to the onset of the lateral motion "
+                    "(``after'': frames after the onset; otherwise time before the onset), for "
+                    "$w=0.4$\\,s and clean data, together with the number of lane changes "
+                    "contributing to each interval. The last column reports the percentage of lane "
+                    "changes for which the model commits to the correct lane change (sustained "
+                    "until the lane crossing, at a false-alarm rate of~5\\%) before the onset of "
+                    "the lateral motion.", "tab:ttm-onset")
+    (TAB / "t6_ttm_onset.tex").write_text(txt)
+
+
+def table_neighbour_info():
+    """Revision (R2 #7, #8): none / full / partial / all-dropped neighbour information,
+    balanced accuracy mean +- std over the three evaluation samplings."""
+    df = pd.read_csv(FIG / "paper_neighbour_info.csv")
+    conds = [("full", "none", 0.0, "full"),
+             ("partial", "iid", 0.4, r"\makecell{i.i.d.\\$\rho=0.4$}"),
+             ("partial", "iid", 0.8, r"\makecell{i.i.d.\\$\rho=0.8$}"),
+             ("partial", "bursty", 0.4, r"\makecell{bursty\\$\rho=0.4$}"),
+             ("partial", "bursty", 0.8, r"\makecell{bursty\\$\rho=0.8$}"),
+             ("all dropped", "iid", 1.0, "all dropped")]
+    models = [("GMM-marg", "GMM-kin", "GMM-marg"), ("GBM-mean", "GBM-kin", "GBM-mean"),
+              ("GBM-LOCF", "GBM-kin", "GBM-LOCF")]
+    pm = lambda r: f"${r.acc:.1f}\\pm{r.acc_std:.1f}$"
+    header = [r"$h$", "Method", r"kin.\ only"] + [c[3] for c in conds]
+    rows = []
+    for H in sorted(df.H.unique()):
+        d = df[df.H == H]
+        for i, (m, kin, name) in enumerate(models):
+            r_none = d[d.model == kin].iloc[0]
+            cells = []
+            for cond, dt, rho, _ in conds:
+                r = d[(d.model == m) & (d.condition == cond) & (d.dropout == dt) & np.isclose(d.rho, rho)]
+                cells.append(pm(r.iloc[0]))
+            rows.append([f"{H:g}\\,s" if i == 0 else "", name, pm(r_none)] + cells)
+    rows = _midrule_between(rows, every=len(models))
+    txt = _booktabs(header, rows, "ll" + "r" * (len(conds) + 1),
+                    "Balanced accuracy in percent (mean~$\\pm$~standard deviation over the three "
+                    "evaluation samplings) for $w=0.4$\\,s. ``kin.\\ only'': models trained and "
+                    "evaluated on the kinematic features only; all other columns: models using the "
+                    "compact feature set, evaluated with complete observations (``full''), under "
+                    "i.i.d.\\ and bursty neighbor dropout with rate~$\\rho$, and with all surrounding "
+                    "observations missing (``all dropped'').", "tab:neighbour-info")
+    # wide table: scale to the text width (needs graphicx; \makecell needs makecell)
+    txt = txt.replace("  \\begin{tabular}", "  \\resizebox{\\textwidth}{!}{\n  \\begin{tabular}") \
+             .replace("  \\end{tabular}", "  \\end{tabular}\n  }")
+    (TAB / "t7_neighbour_info.tex").write_text(txt)
+
+
+def table_dataset():
+    """Revision (R1): composition of the data, from paper_dataset.py."""
+    d = pd.read_csv(FIG / "paper_dataset.csv").set_index("row")
+    n = lambda v: f"{int(v):,}".replace(",", "{,}")
+    labels = [("all", f"highD, all {int(d.loc['all', 'n_recordings'])} recordings"),
+              ("selected", f"{int(d.loc['selected', 'n_recordings'])} selected recordings"),
+              ("filtered", "after filtering")]
+    rows = [[lab, n(d.loc[r, "tracks"]), n(d.loc[r, "K"]), n(d.loc[r, "L"]), n(d.loc[r, "R"]),
+             n(d.loc[r, "several"]) if d.loc[r, "several"] else "--"] for r, lab in labels]
+    txt = _booktabs(["", "Tracks", "Keep (K)", "Left (L)", "Right (R)", "Several changes"],
+                    rows, "@{}lrrrrr@{}",
+                    "Composition of the data in terms of vehicle tracks without lane change (K), "
+                    "with a single lane change to the left (L) or right (R), and with several "
+                    "lane changes.", "tab:dataset")
+    (TAB / "t8_dataset.tex").write_text(txt.replace("  \\centering", "  \\centering\n  \\small"))
+
+
+def table_failures():
+    """Revision (R1): error rates per subset of the evaluation instants, from
+    paper_failures.py (h=4 s, w=0.4 s, clean, three balanced samplings pooled)."""
+    D = pd.read_csv(FIG / "paper_failures_instants.csv")
+    models = ["filter-GBM", "filter-GMM"]
+
+    def rate(mask_fn, err=None):
+        out = []
+        for m in models:
+            s = D[D.model == m]; s = s[mask_fn(s)]
+            out.append(100 * np.mean(s.error == err if err else s.error != "correct"))
+        return len(s), out
+
+    LC = lambda s: s.true != 0
+    groups = [
+        ("All", [("total error", lambda s: s.true >= 0, None),
+                 ("missed lane changes", lambda s: s.true >= 0, "missed"),
+                 ("wrong side", lambda s: s.true >= 0, "wrong side"),
+                 ("false alarms", lambda s: s.true >= 0, "false alarm")]),
+        ("Lane changes", [("time to lane change $\\leq 2$\\,s", lambda s: LC(s) & (s.ttlc <= 2), None),
+                          ("time to lane change $(2,3]$\\,s", lambda s: LC(s) & (s.ttlc > 2) & (s.ttlc <= 3), None),
+                          ("time to lane change $(3,4]$\\,s", lambda s: LC(s) & (s.ttlc > 3), None),
+                          None,
+                          ("after onset of lateral motion", lambda s: LC(s) & (s.tto <= 0), None),
+                          ("$\\leq 1$\\,s before onset", lambda s: LC(s) & (s.tto > 0) & (s.tto <= 1), None),
+                          ("$> 1$\\,s before onset", lambda s: LC(s) & (s.tto > 1), None),
+                          None,
+                          ("left, before onset", lambda s: (s.true == 1) & (s.tto > 0), None),
+                          ("right, before onset", lambda s: (s.true == 2) & (s.tto > 0), None)]),
+        ("Lane keeping", [("$|v_y| < 0.2$\\,m/s", lambda s: (s.true == 0) & (s.abs_vy < 0.2), None),
+                          ("$|v_y| \\geq 0.2$\\,m/s", lambda s: (s.true == 0) & (s.abs_vy >= 0.2), None)]),
+    ]
+    rows = []
+    for gi, (gname, items) in enumerate(groups):
+        if gi:
+            rows.append(None)
+        first = True
+        for it in items:
+            if it is None:
+                rows.append(r"\cmidrule{2-5}"); continue
+            name, fn, err = it
+            n, (a, b) = rate(fn, err)
+            rows.append([gname if first else "", name, f"{n:,}".replace(",", "{,}"), f"{a:.1f}", f"{b:.1f}"])
+            first = False
+    txt = _booktabs(["", "Subset", "Instants", "filter-GBM", "filter-GMM"], rows, "@{}llrrr@{}",
+                    "Error rates in percent for different subsets of the evaluation instants "
+                    "($h=4$\\,s, $w=0.4$\\,s, clean data). The first "
+                    "block splits the total error into missed lane changes, confusions of left and "
+                    "right lane changes, and false alarms. All other rows report the total error "
+                    "within the respective subset.", "tab:failures")
+    (TAB / "t9_failures.tex").write_text(txt.replace("  \\centering", "  \\centering\n  \\small"))
+
+
+def _midrule_between(rows, every):
+    """Insert a \\midrule between consecutive blocks of `every` rows."""
+    out = []
+    for i, r in enumerate(rows):
+        if i and i % every == 0:
+            out.append(None)
+        out.append(r)
+    return out
+
+
 def table_benchmark():
-    """T1: our GMM/GBM (compact) balanced accuracy vs horizon, against TN2."""
+    """T1: our GMM/GBM (compact) overall accuracy vs horizon, per-frame and with the
+    recursive filter (w = 0.4 s), against the TN2 numbers reported in the literature."""
     df = pd.read_csv(FIG / "scope_horizon.csv")
     c = df[df.scope == "compact"].sort_values("H")
     rows = []
     for _, r in c.iterrows():
         h = int(r.H)
         tn2 = f"{TN2[h]:.1f}" if h in TN2 else "--"
-        rows.append([f"{h}", f"{r.gmm_acc:.1f}", f"{r.gbm_acc:.1f}", tn2])
+        rows.append([f"{h}", f"{r.gmm_acc:.1f}", f"{r.gmm_filt_acc:.1f}",
+                     f"{r.gbm_acc:.1f}", f"{r.gbm_filt_acc:.1f}", tn2])
     txt = _booktabs(
-        [r"$h$ (s)", "GMM", "GBM", r"TN2\,\cite{cristofaro2026prediction}"],
-        rows, "cccc",
-        "Overall accuracy in percent compared to the~TN2 transformer baseline "
+        [r"$h$ (s)", "GMM (per-frame)", "filter-GMM", "GBM (per-frame)", "filter-GBM",
+         r"TN2\,\cite{cristofaro2026prediction}"],
+        rows, "cccccc",
+        "Overall accuracy in percent of the per-frame emission models and of the recursive "
+        "Bayesian filter (window length~$w=0.4$\\,s) compared to the~TN2 transformer model "
         "from~\\cite{cristofaro2026prediction} across different prediction horizons. "
-        "For comparability with the number reported in~\\cite{cristofaro2026prediction}, "
-        "accuracy here is measured on a keep-vs-change-balanced test set which matches "
-        "their construction of the test data.", "tab:benchmark")
+        "Accuracy is measured on a keep-vs-change-balanced test set constructed according "
+        "to the description in~\\cite{cristofaro2026prediction}.", "tab:benchmark")
     (TAB / "t1_benchmark.tex").write_text(txt)
 
 
@@ -425,6 +611,77 @@ def window_dats():
     return made
 
 
+WH_EMISSIONS = [("filter-GBM", "gbm"), ("filter-GMM", "gmm")]
+
+
+def window_horizon_dats():
+    """Revision (R2 #4-#6): paper_window_horizon.csv -> one .dat per emission with, for
+    every (w, h) cell, the accuracy difference to w=0 (pp) and the flip-rate relative to
+    w=0 (%). Rows are ordered h-major / w-minor as required by pgfplots `matrix plot*`."""
+    d = pd.read_csv(FIG / "paper_window_horizon.csv")
+    ws = sorted(d.w.unique(), key=lambda v: (np.isinf(v), v))
+    out = {}
+    for emis, tag in WH_EMISSIONS:
+        e = d[d.emission == emis]
+        rows = []
+        for H in sorted(e.H.unique()):
+            s = e[e.H == H].set_index("w")
+            for i, w_ in enumerate(ws):
+                rows.append(dict(idx=i, h=int(H), dacc=round(s.acc[w_] - s.acc[0.0], 3),
+                                 rflip=round(100 * s.flip[w_] / s.flip[0.0], 2),
+                                 acc=round(s.acc[w_], 3), flip=round(s.flip[w_], 4)))
+        pd.DataFrame(rows).to_csv(DAT / f"window_horizon_{tag}.dat", sep=" ", index=False)
+        out[tag] = pd.DataFrame(rows)
+    return ws, out
+
+
+def window_horizon_figure():
+    """Revision (R2 #4-#6): 2x2 heat maps (rows: emission, columns: accuracy difference
+    to w=0 / flip-rate relative to w=0) over filter window w and horizon h."""
+    ws, data = window_horizon_dats()
+    labels = [r"$\infty$" if np.isinf(v) else f"{v:g}" for v in ws]
+    lim = {"dacc": (min(float(v.dacc.min()) for v in data.values()), 0.0),
+           "rflip": (min(float(v.rflip.min()) for v in data.values()), 100.0)}
+    lo = np.floor(lim["dacc"][0] * 2) / 2                    # symmetric-ish, round to 0.5 pp
+    hi = max(0.5, np.ceil(max(float(v.dacc.max()) for v in data.values()) * 2) / 2)
+    fmin = np.floor(lim["rflip"][0] / 10) * 10
+    panels = [("dacc", r"accuracy difference to $w=0$ (pp)", lo, hi,
+               ",".join(f"{v:g}" for v in np.arange(lo, hi + 1e-9, 0.5))),
+              ("rflip", r"flip-rate relative to $w=0$ (\%)", fmin, 100,
+               ",".join(f"{v:g}" for v in np.arange(fmin, 100 + 1e-9, 20)))]
+    xtick = ",".join(str(i) for i in range(len(ws)))
+    L = [r"% AUTO-GENERATED by scripts/paper/build_latex.py",
+         r"\begin{figure}[htbp]", r"  \centering", r"  \begin{tikzpicture}",
+         r"  \begin{groupplot}[group style={group size=2 by 2, horizontal sep=2.8cm, vertical sep=0.9cm,"
+         r" xticklabels at=edge bottom},"
+         r" paperaxis, grid=none, width=0.36\linewidth, height=3.9cm, enlargelimits=false,"
+         f" xtick={{{xtick}}}, xticklabels={{{','.join(labels)}}}, ytick={{1,2,3,4,5,6}},"
+         r" x tick label style={font=\scriptsize}, y tick label style={font=\scriptsize},"
+         r" colormap/viridis, title style={font=\small\bfseries},"
+         r" ylabel style={align=center}]"]
+    for r_, (emis, tag) in enumerate(WH_EMISSIONS):
+        for c_, (col, title, vmin, vmax, cticks) in enumerate(panels):
+            opt = ["colorbar", f"point meta min={vmin:g}", f"point meta max={vmax:g}",
+                   "colorbar style={width=0.18cm, at={(1.04,1)}, anchor=north west, ytick={%s},"
+                   " tick label style={font=\\scriptsize}}" % cticks]
+            if r_ == 0:
+                opt.append(f"title={{{title}}}")
+            if c_ == 0:
+                opt.append(f"ylabel={{\\textbf{{{emis}}}\\\\horizon $h$ (s)}}")
+            if r_ == len(WH_EMISSIONS) - 1:
+                opt.append(r"xlabel={filter window $w$ (s)}")
+            L.append("    \\nextgroupplot[" + ", ".join(o for o in opt if o) + "]")
+            L.append(f"      \\addplot[matrix plot*, mesh/cols={len(ws)}, point meta=explicit]"
+                     f" table[x=idx, y=h, meta={col}]{{\\datpath window_horizon_{tag}.dat}};")
+    L += [r"  \end{groupplot}", r"  \end{tikzpicture}",
+          r"  \caption{Joint influence of the filter window length~$w$ and the prediction horizon~$h$ "
+          r"on clean data. Left: difference of the balanced accuracy to the per-frame classifier "
+          r"($w=0$) at the same horizon, in percentage points. Right: flip-rate relative to the "
+          r"per-frame classifier at the same horizon.}",
+          r"  \label{fig:window-horizon}", r"\end{figure}"]
+    (FIGDIR / "fig_window_horizon.tex").write_text("\n".join(L) + "\n")
+
+
 def window_figure():
     """Filter-window sweep: 3 panels (accuracy / flip-rate / sustained recall@1s)
     vs w (incl. w=inf), each on its own y-scale; filter-GMM vs filter-GBM."""
@@ -613,9 +870,11 @@ def write_preview():
     figs = ["fig_scope_horizon", "fig_robustness_dropout",
             "fig_robustness_horizon", "fig_train_dropout",
             "fig_baselines", "fig_consistency", "fig_window", "fig_window_dropout",
-            "fig_calibration", "fig_reliability", "fig_anticipation"]
+            "fig_calibration", "fig_reliability", "fig_anticipation", "fig_window_horizon"]
     figs = [f for f in figs if (FIGDIR / f"{f}.tex").exists()]     # skip not-yet-built
-    tabs = [t for t in ["t1_benchmark", "t2_robustness", "t4_calibration", "t3_runtime"]
+    tabs = [t for t in ["t1_benchmark", "t2_robustness", "t4_calibration", "t3_runtime",
+                        "t5_ttm_crossing", "t6_ttm_onset", "t7_neighbour_info", "t8_dataset",
+                        "t9_failures"]
             if (TAB / f"{t}.tex").exists()]
     L = [r"\documentclass[11pt]{article}",
          r"\usepackage[margin=2cm]{geometry}",
@@ -659,7 +918,18 @@ if __name__ == "__main__":
     table_benchmark(); table_robustness(); table_runtime()
     if (FIG / "paper_calibration.csv").exists():
         calibration_table()
-    build_figures(); write_preview()
+    if (FIG / "paper_ttm_crossing.csv").exists():          # revision experiments
+        table_ttm_crossing(); table_ttm_onset()
+    if (FIG / "paper_neighbour_info.csv").exists():
+        table_neighbour_info()
+    if (FIG / "paper_dataset.csv").exists():
+        table_dataset()
+    if (FIG / "paper_failures_instants.csv").exists():
+        table_failures()
+    build_figures()
+    if (FIG / "paper_window_horizon.csv").exists():        # revision: w x h heat maps
+        window_horizon_figure()
+    write_preview()
 
     print("wrote .dat files:")
     for stem, keys in sorted(made.items()):
